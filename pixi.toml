@@ -28,6 +28,8 @@ mapclassify = ">=2.11.0,<3"
 requests = ">=2.34.2,<3"
 scipy = ">=1.18.1,<2"
 gdal = ">=3.13.3,<4"
+pvlib = ">=0.16.1,<0.17"
+pyarrow = ">=25.0.0,<26"
 
 [activation.env]
 PYTHONPATH = "${PIXI_PROJECT_ROOT}"

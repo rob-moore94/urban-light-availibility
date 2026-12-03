@@ -6,12 +6,16 @@ This project aims to develop an Urban Light Availability Index (ULA) using LiDAR
 
 The project is developed incrementally. AGENTS.md should be updated as new processing steps are introduced.
 
+The current building-footprint step acquires cloud-hosted ORNL USA Structures
+polygons for raster-backed clusters and creates a binary building raster on
+each existing DSM grid.
+
 ## Development Rules
 
 - Use Python only.
 - Use Pixi exclusively for environment and package management. Do not recommend Conda or standalone pip installations.
 - Use the existing `pixi.toml` configuration.
-- Keep reusable functions in `src/` folder assigning functions to a topic based python file.
+- Keep reusable functions in topic-specific Python files under `src/`.
 - Use notebooks for testing, demonstrations, visualization, and inspecting results. Notebook should contain annotations to highlight user-defined paramters
 - Utility functions should not generate plots.
 - Prioritize readability, interpretability, and scientific accuracy over computational optimization.
@@ -32,10 +36,51 @@ The project is developed incrementally. AGENTS.md should be updated as new proce
 ## Project Structure
 
 - `pixi.toml`: Environment configuration and tasks.
-- `src/utils.py`: Reusable Python functions.
+- `src/spatial.py`: AOI clustering and raster-chunk generation.
+- `src/lidar_discovery.py`: USGS EPT discovery and project selection.
+- `src/raster_processing.py`: DEM/DSM pipeline and raster processing, including the 360-direction light-obstruction utility.
+- `src/building_footprints.py`: Cloud building-footprint acquisition and DSM-grid rasterization.
+- `src/utils.py`: Compatibility exports for existing imports.
 - `test/`: Unit tests.
-- `notebook/`: Processing examples, testing, and visualization.
+- `notebook/`: Processing examples, testing, and visualization, including `building_footprints_example.ipynb`.
 - `beta_code/`: Preliminary code from previous project versions.
+- `output_data/spatial_processing/`: Projected points, cluster bounding boxes, and raster chunk indexes.
+- `output_data/lidar_discovery/`: EPT search reports and selected-project tables.
+- `output_data/light_obstruction/`: Optional obstruction line shapefile and directional/point-summary CSVs.
+- `output_data/building_footprints/`: Per-cluster clipped building GeoPackages and acquisition/rasterization report.
+- `raster_data/`: Cluster rasters and temporary chunk-processing inputs.
+
+## Raster Output Requirements
+
+- Each completed cluster provides one filled DEM (`cluster<ID>_DEM_filled.tif`) and one DSM (`cluster<ID>_DSM.tif`).
+- The filled DEM is the only DEM used for light-obstruction calculations.
+- New cluster finalization uses an intermediate raw DEM only during processing. It removes that intermediate only after the filled DEM has been written and grid-validated against the DSM.
+- Existing unfilled DEM files are legacy data and must not be deleted without user approval.
+- Final DEM and DSM pairs must match in CRS, resolution, extent, dimensions, and pixel alignment.
+- Building rasters are written as `cluster<ID>_buildings.tif` alongside the filled DEM and DSM. They must use the exact corresponding DSM grid and must not resample or modify the elevation rasters.
+- Building class values are `1` for building and `0` for non-building. DSM-invalid cells, when present, use `255` as explicit NoData; zero is always a valid class.
+- `all_touched=False` is the default rasterization rule, so pixels are primarily classified by their centers. `all_touched=True` includes every touched boundary pixel and can expand building footprints.
+
+## Light Obstruction Processing
+
+- `calculate_light_obstruction_angles()` processes one explicitly supplied filled DEM/DSM pair and returns directional results plus a point-coverage report.
+- `calculate_light_obstruction_angles_by_cluster()` discovers filled DEM/DSM pairs, assigns each point once, validates coverage and alignment, and combines results in the input point CRS.
+- The cluster function reports omitted point counts and IDs, missing/invalid raster pairs, coverage or assignment issues, and directional raster-data gaps.
+- Optional exports include all directional records in CSV, point summaries (including `w_mean_ang`) in CSV, and obstruction-only line geometries in a shapefile. The CSV retains full field names; shapefile fields use documented short aliases.
+- Points without suitable LiDAR coverage or valid origin raster values are omitted from calculation results and must be counted in notebook output.
+- A single user-supplied north correction is applied uniformly to raster clusters. Do not infer per-cluster grid convergence without approval.
+
+## Building Footprint Acquisition and Rasterization
+
+- Source: [ORNL USA Structures on Source Cooperative](https://source.coop/wherobots/usa-structures), prioritizing the public GeoParquet product.
+- Use every listed GeoParquet object and do not filter by occupancy class. Source layouts may change; discover the current object inventory rather than assuming occupancy-partition directory names.
+- Read row-group bbox statistics and request only candidate Parquet byte ranges. Require the server to honor HTTP Range requests; fail explicitly rather than downloading a complete national object if range access or spatial pruning is unavailable.
+- Apply exact geometry intersection after the bbox prefilter. Use each matching DSM's full extent as the query/clip extent; cluster bounding-box layers can be slightly smaller after raster-grid alignment.
+- Validate the filled DEM and DSM pair before acquisition. A missing pair is reported and is not interpreted as an area without buildings. Distinguish a successful query with zero intersecting buildings from a failed or incomplete query.
+- `download_building_footprints()` exports clipped per-cluster GeoPackages to `output_data/building_footprints/` and records source object metadata, query status, feature counts, bytes read, paths, and warnings/errors in `building_footprints_report.csv`.
+- Reuse a cached GeoPackage only when its source inventory and raster grid still match. The rasterizer can also accept a local vector path or GeoDataFrame instead of requiring the ORNL source.
+- `rasterize_building_footprints()` uses Rasterio rasterization on the exact DSM grid and writes the binary output to `raster_data/`. It reports building/non-building/NoData pixel counts, building-area percentage, CRS, dimensions, alignment, paths, and errors.
+- Do not create a zero-filled building raster after a failed or incomplete footprint query. Do not modify DEM, DSM, or light-obstruction calculations as part of this step.
 
 ## Input Data
 
@@ -55,6 +100,8 @@ Primary: USGS 3D Elevation Program (3DEP) cloud-optimized LiDAR data hosted on A
 Secondary: Microsoft Planetary Computer STAC API, where relevant LiDAR datasets are available.
 
 Prioritize cloud-native access rather than downloading complete LiDAR datasets.
+
+Building footprints: ORNL USA Structures GeoParquet hosted by Wherobots on Source Cooperative. Use HTTP byte-range reads and Parquet row-group spatial statistics; retain only exact-clipped cluster features locally.
 
 `MA_CentralEastern_1_2021` and `MA_CentralEastern_2_2021` are confirmed to contain streamable EPT data.
 
@@ -219,6 +266,8 @@ These decisions should not be finalized without user approval.
 - Aggregated Urban Light Availability statistics for each input point.
 - Spatial point layer containing light obstruction and availability statistics.
 - Continuous Urban Light Availability raster.
+- Clipped building footprints as per-cluster GeoPackages.
+- DSM-aligned binary building classification rasters and a per-cluster processing report.
 
 ## Pixi Environment
 
@@ -242,3 +291,5 @@ A processing step is complete when:
 - Outputs have been inspected and validated.
 - Relevant unit tests pass.
 - The user has reviewed the results before development proceeds to the next major step.
+- Building footprint acquisition distinguishes successful empty queries from failures and reads only spatially relevant Parquet row groups.
+- Each building raster contains only `0`, `1`, and the explicit DSM NoData value where applicable, and exactly matches its reference DSM grid.
