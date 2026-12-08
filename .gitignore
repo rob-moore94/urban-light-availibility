@@ -1,0 +1,38 @@
+# pixi environments
+.pixi/*
+!.pixi/config.toml
+
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# Jupyter
+.ipynb_checkpoints/
+
+# macOS
+.DS_Store
+
+# Large spatial datasets
+*.tif
+*.tiff
+*.las
+*.laz
+*.gpkg
+*.shp
+*.shx
+*.dbf
+*.prj
+*.cpg
+*.parquet
+
+# Data and generated outputs
+data/
+outputs/
+
+# Temporary files
+temp/
+tmp/
+
+# Credentials
+.env
