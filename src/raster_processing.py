@@ -218,6 +218,7 @@ def process_ept_cluster(
     output_dir,
     query_buffer=3.0,
     max_attempts=3,
+    resolution=1.0,
 ):
     """
     Generate DEM/DSM chunks for one cluster using AWS EPT.
@@ -284,7 +285,7 @@ def process_ept_cluster(
                 return (
                     src.count == 1
                     and src.crs == chunks.crs
-                    and np.allclose(src.res, (1.0, 1.0))
+                    and np.allclose(src.res, (resolution, resolution))
                     and np.allclose(
                         tuple(src.bounds), bounds,
                         atol=1e-6, rtol=0
@@ -378,14 +379,14 @@ def process_ept_cluster(
                         ept_url, bounds, path,
                         target_crs=target_crs,
                         source_crs=source_crs,
-                        resolution=1.0,
+                        resolution=resolution,
                     )
                 else:
                     pipeline = create_ept_dsm_pipeline(
                         ept_url, bounds, path,
                         target_crs=target_crs,
                         source_crs=source_crs,
-                        resolution=1.0,
+                        resolution=resolution,
                     )
 
                 pipeline["pipeline"][0]["bounds"] = reader_bounds
@@ -980,6 +981,431 @@ def _export_light_obstruction_results(results, output_dir):
         driver="ESRI Shapefile",
         index=False,
     )
+
+
+def classify_obstruction_types(
+    directional_angles,
+    obstruction_lines,
+    raster_dir="raster_data",
+    export_results=False,
+    output_dir="output_data/light_obstruction",
+    output_format="parquet",
+    overwrite=False,
+):
+    """
+    Classify the maximum obstruction recorded for each direction.
+
+    Positive obstruction directions are joined to the existing obstruction
+    line layer using point, source-row, cluster, and azimuth identifiers. The
+    line endpoint is the same ray-sampling coordinate used to read the DSM.
+    That endpoint is transformed to the aligned building raster CRS and
+    sampled without recalculating any obstruction angles.
+
+    Directions marked ``unobstructed`` with complete DSM coverage are
+    classified as ``none``. Incomplete obstruction coverage, missing line
+    geometry, absent or invalid building rasters, and building-raster NoData
+    are classified as ``unknown``. Building values 1 and 0 mean ``building``
+    and ``non_building``, respectively.
+
+    Parameters
+    ----------
+    directional_angles : pandas.DataFrame
+        Full directional table returned by the cluster obstruction workflow.
+        It must contain point, source-row, cluster, azimuth, angle, and status
+        columns. Existing columns and rows are retained.
+    obstruction_lines : geopandas.GeoDataFrame
+        Existing obstruction-only line layer. Its geometry must have a
+        defined CRS, and it must contain ``point_id``, ``src_row``,
+        ``cluster``, and ``azimuth`` fields.
+    raster_dir : str or Path, default "raster_data"
+        Directory containing cluster DSM and building classification rasters.
+    export_results : bool, default False
+        Export classified directional records when true.
+    output_dir : str or Path, default "output_data/light_obstruction"
+        Directory for optional classified table exports.
+    output_format : {"csv", "parquet", "both"}, default "parquet"
+        Format(s) used when exports are enabled.
+    overwrite : bool, default False
+        Allow replacement of existing classified files.
+
+    Returns
+    -------
+    tuple
+        A DataFrame containing all original directional records plus
+        ``obstruction_type`` and ``obstruction_type_status``, and a report
+        containing class counts, unknown reasons, raster issues, and paths.
+
+    Raises
+    ------
+    TypeError
+        If the input directional table or line layer has the wrong type.
+    ValueError
+        If required columns or unique join keys are invalid.
+    FileExistsError
+        If export targets exist and ``overwrite`` is false.
+    """
+    if not isinstance(directional_angles, pd.DataFrame):
+        raise TypeError("directional_angles must be a pandas DataFrame")
+    if not isinstance(obstruction_lines, gpd.GeoDataFrame):
+        raise TypeError("obstruction_lines must be a GeoDataFrame")
+    if obstruction_lines.crs is None:
+        raise ValueError("obstruction_lines must have a defined CRS")
+    if not isinstance(overwrite, bool):
+        raise TypeError("overwrite must be a boolean")
+    if output_format not in {"csv", "parquet", "both"}:
+        raise ValueError("output_format must be 'csv', 'parquet', or 'both'")
+
+    directional_required = {
+        "point_id",
+        "source_point_row",
+        "cluster_id",
+        "directional_azimuth",
+        "obstruction_angle_deg",
+        "angle_status",
+        "raster_status",
+    }
+    missing_columns = directional_required - set(directional_angles.columns)
+    if missing_columns:
+        raise ValueError(
+            "directional_angles is missing required columns: "
+            f"{sorted(missing_columns)}"
+        )
+    line_required = {"point_id", "src_row", "cluster", "azimuth"}
+    missing_line_columns = line_required - set(obstruction_lines.columns)
+    if missing_line_columns:
+        raise ValueError(
+            "obstruction_lines is missing required fields: "
+            f"{sorted(missing_line_columns)}"
+        )
+    if directional_angles["point_id"].isna().any():
+        raise ValueError("Directional point identifiers cannot be missing")
+    if obstruction_lines["point_id"].isna().any():
+        raise ValueError("Obstruction-line point identifiers cannot be missing")
+
+    def integer_values(values, name, minimum=None, maximum=None):
+        numeric = pd.to_numeric(values, errors="coerce")
+        if numeric.isna().any() or (numeric % 1 != 0).any():
+            raise ValueError(f"{name} values must be finite integers")
+        if minimum is not None and (numeric < minimum).any():
+            raise ValueError(f"{name} values must be at least {minimum}")
+        if maximum is not None and (numeric > maximum).any():
+            raise ValueError(f"{name} values must be no greater than {maximum}")
+        return numeric.astype("int64")
+
+    classified = directional_angles.copy()
+    classified["source_point_row"] = integer_values(
+        classified["source_point_row"],
+        "source_point_row",
+        minimum=0,
+    )
+    classified["cluster_id"] = integer_values(
+        classified["cluster_id"],
+        "cluster_id",
+        minimum=0,
+    )
+    classified["directional_azimuth"] = integer_values(
+        classified["directional_azimuth"],
+        "directional_azimuth",
+        minimum=0,
+        maximum=359,
+    )
+    direction_keys = [
+        "point_id",
+        "source_point_row",
+        "cluster_id",
+        "directional_azimuth",
+    ]
+    if classified.duplicated(direction_keys).any():
+        raise ValueError("Directional point/cluster/azimuth keys must be unique")
+
+    line_table = pd.DataFrame({
+        "point_id": obstruction_lines["point_id"].astype(str).to_numpy(),
+        "source_point_row": integer_values(
+            obstruction_lines["src_row"],
+            "obstruction-line source row",
+            minimum=0,
+        ).to_numpy(),
+        "cluster_id": integer_values(
+            obstruction_lines["cluster"],
+            "obstruction-line cluster",
+            minimum=0,
+        ).to_numpy(),
+        "directional_azimuth": integer_values(
+            obstruction_lines["azimuth"],
+            "obstruction-line azimuth",
+            minimum=0,
+            maximum=359,
+        ).to_numpy(),
+        "obstruction_line": list(obstruction_lines.geometry),
+    })
+    if line_table.duplicated(direction_keys).any():
+        raise ValueError("Obstruction-line join keys must be unique")
+
+    classified["point_id"] = classified["point_id"].astype(str)
+    classified = classified.merge(
+        line_table,
+        how="left",
+        on=direction_keys,
+        validate="one_to_one",
+        sort=False,
+    )
+    angle_values = pd.to_numeric(
+        classified["obstruction_angle_deg"],
+        errors="coerce",
+    ).to_numpy(dtype="float64")
+    angle_status = classified["angle_status"].astype(str).to_numpy()
+    raster_status = classified["raster_status"].astype(str).to_numpy()
+    classified["obstruction_type"] = "unknown"
+    classified["obstruction_type_status"] = "invalid_obstruction_angle"
+
+    complete_unobstructed = (
+        (angle_status == "unobstructed")
+        & (raster_status == "complete")
+        & np.isfinite(angle_values)
+        & (angle_values == 0)
+    )
+    classified.loc[complete_unobstructed, "obstruction_type"] = "none"
+    classified.loc[
+        complete_unobstructed,
+        "obstruction_type_status",
+    ] = "valid_unobstructed_direction"
+
+    classified.loc[
+        raster_status == "partial_missing",
+        "obstruction_type_status",
+    ] = "incomplete_obstruction_coverage"
+    classified.loc[
+        raster_status != "complete",
+        "obstruction_type_status",
+    ] = np.where(
+        raster_status[raster_status != "complete"] == "partial_missing",
+        "incomplete_obstruction_coverage",
+        "missing_obstruction_coverage",
+    )
+
+    positive_obstruction = (
+        (angle_status == "obstruction")
+        & (raster_status == "complete")
+        & np.isfinite(angle_values)
+        & (angle_values > 0)
+    )
+    classified.loc[
+        positive_obstruction,
+        "obstruction_type_status",
+    ] = "awaiting_building_sample"
+
+    raster_dir = Path(raster_dir)
+    raster_issues = []
+    sample_indexes = np.flatnonzero(positive_obstruction)
+    if len(sample_indexes):
+        for cluster_id in sorted(
+            classified.loc[sample_indexes, "cluster_id"].unique()
+        ):
+            cluster_indexes = sample_indexes[
+                classified.loc[sample_indexes, "cluster_id"].to_numpy()
+                == cluster_id
+            ]
+            dsm_path = raster_dir / f"cluster{cluster_id}_DSM.tif"
+            building_path = raster_dir / f"cluster{cluster_id}_buildings.tif"
+            if not dsm_path.is_file() or not building_path.is_file():
+                missing = [
+                    str(path)
+                    for path in (dsm_path, building_path)
+                    if not path.is_file()
+                ]
+                classified.loc[
+                    cluster_indexes,
+                    "obstruction_type_status",
+                ] = "missing_building_raster"
+                raster_issues.append({
+                    "cluster_id": int(cluster_id),
+                    "issue": "missing_raster",
+                    "paths": missing,
+                })
+                continue
+
+            try:
+                with (
+                    rasterio.open(dsm_path) as dsm,
+                    rasterio.open(building_path) as buildings,
+                ):
+                    if dsm.crs is None or buildings.crs is None:
+                        raise ValueError("DSM or building raster CRS is missing")
+                    if (
+                        dsm.crs != buildings.crs
+                        or dsm.transform != buildings.transform
+                        or dsm.res != buildings.res
+                        or dsm.bounds != buildings.bounds
+                        or (dsm.width, dsm.height)
+                        != (buildings.width, buildings.height)
+                    ):
+                        raise ValueError(
+                            "Building raster is not aligned with its DSM"
+                        )
+                    if (
+                        buildings.count != 1
+                        or np.dtype(buildings.dtypes[0]) != np.dtype("uint8")
+                        or buildings.nodata != 255
+                    ):
+                        raise ValueError(
+                            "Building raster must be single-band uint8 "
+                            "with NoData 255"
+                        )
+
+                    line_geometries = classified.loc[
+                        cluster_indexes,
+                        "obstruction_line",
+                    ]
+                    valid_line_mask = np.asarray([
+                        isinstance(line_geometry, LineString)
+                        and not line_geometry.is_empty
+                        and len(line_geometry.coords) >= 2
+                        for line_geometry in line_geometries
+                    ])
+                    line_indexes = line_geometries.index.to_numpy()
+                    classified.loc[
+                        line_indexes[~valid_line_mask],
+                        "obstruction_type_status",
+                    ] = "missing_obstruction_line"
+                    valid_line_indexes = line_indexes[valid_line_mask]
+
+                    if len(valid_line_indexes) == 0:
+                        continue
+
+                    endpoint_coordinates = np.asarray([
+                        line_geometry.coords[-1][:2]
+                        for line_geometry, is_valid in zip(
+                            line_geometries,
+                            valid_line_mask,
+                        )
+                        if is_valid
+                    ])
+                    transformer = Transformer.from_crs(
+                        obstruction_lines.crs,
+                        buildings.crs,
+                        always_xy=True,
+                    )
+                    endpoint_x, endpoint_y = transformer.transform(
+                        endpoint_coordinates[:, 0],
+                        endpoint_coordinates[:, 1],
+                    )
+                    rows, columns = rowcol(
+                        buildings.transform,
+                        endpoint_x,
+                        endpoint_y,
+                    )
+                    rows = np.asarray(rows, dtype="int64")
+                    columns = np.asarray(columns, dtype="int64")
+                    in_bounds = (
+                        (rows >= 0)
+                        & (rows < buildings.height)
+                        & (columns >= 0)
+                        & (columns < buildings.width)
+                    )
+                    class_values = np.full(
+                        len(valid_line_indexes),
+                        255,
+                        dtype="uint8",
+                    )
+                    if in_bounds.any():
+                        building_data = buildings.read(1)
+                        class_values[in_bounds] = building_data[
+                            rows[in_bounds],
+                            columns[in_bounds],
+                        ]
+                    classified.loc[
+                        valid_line_indexes[~in_bounds],
+                        "obstruction_type_status",
+                    ] = "obstruction_endpoint_outside_raster"
+                    for class_value, obstruction_type, status in (
+                        (0, "non_building", "classified_non_building"),
+                        (1, "building", "classified_building"),
+                    ):
+                        selected_indexes = valid_line_indexes[
+                            in_bounds & (class_values == class_value)
+                        ]
+                        classified.loc[
+                            selected_indexes,
+                            "obstruction_type",
+                        ] = obstruction_type
+                        classified.loc[
+                            selected_indexes,
+                            "obstruction_type_status",
+                        ] = status
+                    nodata_indexes = valid_line_indexes[
+                        in_bounds & (class_values == 255)
+                    ]
+                    classified.loc[
+                        nodata_indexes,
+                        "obstruction_type_status",
+                    ] = "building_raster_nodata"
+                    invalid_indexes = valid_line_indexes[
+                        in_bounds & ~np.isin(class_values, [0, 1, 255])
+                    ]
+                    classified.loc[
+                        invalid_indexes,
+                        "obstruction_type_status",
+                    ] = "invalid_building_class"
+            except (OSError, rasterio.errors.RasterioError, ValueError) as exc:
+                classified.loc[
+                    cluster_indexes,
+                    "obstruction_type_status",
+                ] = "invalid_building_raster"
+                raster_issues.append({
+                    "cluster_id": int(cluster_id),
+                    "issue": "invalid_raster",
+                    "error": str(exc),
+                })
+
+    classified = classified.drop(columns=["obstruction_line"])
+    class_counts = {
+        value: int(classified["obstruction_type"].eq(value).sum())
+        for value in ("building", "non_building", "none", "unknown")
+    }
+    unknown_reasons = (
+        classified.loc[
+            classified["obstruction_type"] == "unknown",
+            "obstruction_type_status",
+        ]
+        .value_counts()
+        .astype(int)
+        .to_dict()
+    )
+    report = {
+        "input_directional_records": len(directional_angles),
+        "classified_directional_records": len(classified),
+        "classification_counts": class_counts,
+        "unknown_reasons": unknown_reasons,
+        "raster_issues": raster_issues,
+        "exported_paths": [],
+    }
+
+    if export_results:
+        formats = (
+            ["csv", "parquet"]
+            if output_format == "both"
+            else [output_format]
+        )
+        output_dir = Path(output_dir)
+        output_dir.mkdir(parents=True, exist_ok=True)
+        output_paths = [
+            output_dir / f"classified_obstruction_angles.{extension}"
+            for extension in formats
+        ]
+        existing_paths = [path for path in output_paths if path.exists()]
+        if existing_paths and not overwrite:
+            raise FileExistsError(
+                "Classified obstruction output exists: "
+                + ", ".join(str(path) for path in existing_paths)
+            )
+        for path in output_paths:
+            if path.suffix == ".csv":
+                classified.to_csv(path, index=False)
+            else:
+                classified.to_parquet(path, index=False)
+        report["exported_paths"] = [str(path) for path in output_paths]
+
+    return classified, report
 
 
 def calculate_light_obstruction_angles_by_cluster(

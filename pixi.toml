@@ -30,6 +30,7 @@ scipy = ">=1.18.1,<2"
 gdal = ">=3.13.3,<4"
 pvlib = ">=0.16.1,<0.17"
 pyarrow = ">=25.0.0,<26"
+seaborn = ">=0.13.2,<0.14"
 
 [activation.env]
 PYTHONPATH = "${PIXI_PROJECT_ROOT}"

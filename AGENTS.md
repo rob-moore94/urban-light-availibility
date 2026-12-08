@@ -38,8 +38,9 @@ each existing DSM grid.
 - `pixi.toml`: Environment configuration and tasks.
 - `src/spatial.py`: AOI clustering and raster-chunk generation.
 - `src/lidar_discovery.py`: USGS EPT discovery and project selection.
-- `src/raster_processing.py`: DEM/DSM pipeline and raster processing, including the 360-direction light-obstruction utility.
+- `src/raster_processing.py`: DEM/DSM pipeline and raster processing, including the 360-direction light-obstruction utility and building-type classification.
 - `src/building_footprints.py`: Cloud building-footprint acquisition and DSM-grid rasterization.
+- `src/solar_processing.py`: Timezone-aware timestamp generation, cluster-center solar positions, Solar Availability Index calculations, and tabular exports.
 - `src/utils.py`: Compatibility exports for existing imports.
 - `test/`: Unit tests.
 - `notebook/`: Processing examples, testing, and visualization, including `building_footprints_example.ipynb`.
@@ -48,6 +49,8 @@ each existing DSM grid.
 - `output_data/lidar_discovery/`: EPT search reports and selected-project tables.
 - `output_data/light_obstruction/`: Optional obstruction line shapefile and directional/point-summary CSVs.
 - `output_data/building_footprints/`: Per-cluster clipped building GeoPackages and acquisition/rasterization report.
+- `output_data/solar_position/`: Cluster-center solar azimuth/elevation tables and location/method metadata.
+- `output_data/solar_availability/`: Optional point-level weighted and binary Solar Availability Index summaries, selected-point timestamp details, and metadata.
 - `raster_data/`: Cluster rasters and temporary chunk-processing inputs.
 
 ## Raster Output Requirements
@@ -69,6 +72,28 @@ each existing DSM grid.
 - Optional exports include all directional records in CSV, point summaries (including `w_mean_ang`) in CSV, and obstruction-only line geometries in a shapefile. The CSV retains full field names; shapefile fields use documented short aliases.
 - Points without suitable LiDAR coverage or valid origin raster values are omitted from calculation results and must be counted in notebook output.
 - A single user-supplied north correction is applied uniformly to raster clusters. Do not infer per-cluster grid convergence without approval.
+
+## Solar Position Processing
+
+- `generate_timestamps()` creates timezone-aware timestamps for every valid calendar day in the inclusive start/end months and years. The daily start is included; the end hour is included when it falls on the selected interval. Nonexistent daylight-saving times are skipped, repeated times are retained as distinct chronological instants, and invalid inputs raise errors.
+- The initial growing-season configuration is May 1 through September 30, 2026, 4 AM–10 PM America/New_York time at 10-minute intervals. It produces 16,677 timestamps; retain below-horizon values.
+- `calculate_solar_positions()` uses each existing cluster bounding box's center in its projected CRS, transforms that center to EPSG:4326, then calls pvlib once per cluster with the complete timestamp index. It stores true-north azimuth and geometric `elevation` as Float32; do not use apparent elevation or round the stored azimuth.
+- The output tables are wide format with matching timezone-aware timestamp indexes and `cluster<ID>` columns. `export_solar_positions()` supports CSV, Parquet, or both; Parquet preserves the timezone name and Float32 values, and CSV writes timestamps with UTC offsets. Cluster locations and calculation metadata are recorded alongside the tables.
+- Solar-position files are written to `output_data/solar_position/`. Existing outputs are not overwritten unless `overwrite=True`; choose a separate output directory for another analysis configuration when keeping both runs.
+- Cluster-center tables are exploratory, not proof of point-level equivalence. In the 2026 assessment of five sample points in the largest existing bbox (cluster 1), one-degree azimuth rounding differed from the bbox center at 6.673% of timestamps when center elevation was at least 20°. Do not assume center values select the same obstruction direction at every point; review [NOTES.md](./NOTES.md) and complete additional spatial assessment before using these values for point-level availability calculations.
+
+## Solar Availability Index Processing
+
+- `classify_obstruction_types()` in `src/raster_processing.py` joins each maximum-obstruction direction to its existing line endpoint and samples the aligned building raster. It classifies directions as `building`, `non_building`, `none`, or `unknown`; it does not recalculate obstruction angles.
+- Classified directional records can be exported to `output_data/light_obstruction/classified_obstruction_angles.parquet` (or CSV/both) without overwriting existing files unless requested.
+- `calculate_solar_availability_index()` in `src/solar_processing.py` combines each point's complete 360-direction table with the existing timezone-aware cluster-center solar tables. It reuses a point's existing cluster assignment when provided; otherwise it assigns by unique containment in the existing cluster bounding boxes. It retains every input point and reports missing, invalid, ambiguous, or incomplete data rather than substituting zero.
+- Solar timestamps are eligible only when geometric elevation is strictly above 0 degrees and at least the configured threshold (20 degrees by default). Pool eligible timestamps with equal weight; do not average daily or monthly scores first.
+- The primary weighted SAI uses 1 for lit, 0 for shaded by a building, and `non_building_shade_weight` (default 0.5) for shaded by non-building obstruction. A valid shaded direction with unknown obstruction type is excluded from the weighted denominator; a lit direction with unknown type still contributes 1.
+- The binary SAI is the simple mean of lit=1 and shaded=0 for valid obstruction angles, regardless of building or non-building class. A shaded unknown-type direction contributes 0 to this score.
+- Any selected direction with incomplete obstruction raster coverage, including `partial_missing`, is invalid for both scores. Missing angles or missing directional records are also excluded. Report eligible timestamps, partial-coverage exclusions, other invalid observations, binary and weighted denominators, and unknown-type shaded exclusions separately.
+- Convert true solar azimuth to the local projected-grid bearing using `round_half_up((solar_azimuth - meridian_convergence - obstruction_north_correction) % 360)`. The calculation uses point-specific local meridian convergence, rounds half-degree values upward, and wraps 359.5 degrees to direction 0. Apply the north correction once at lookup time; provide explicitly the same correction that was used to generate the obstruction directions.
+- The solar inputs remain cluster-center approximations. The SAI does not recalculate solar positions at each point; keep the documented 6.673% one-degree lookup discrepancy in mind and do not claim point-specific solar equivalence.
+- The function returns an input-CRS summary GeoDataFrame, optional timestamp details for selected point IDs only, and a processing report. Optional CSV, Parquet, and JSON exports go to `output_data/solar_availability/` and are protected from accidental overwrite.
 
 ## Building Footprint Acquisition and Rasterization
 
@@ -148,8 +173,8 @@ DEM and DSM rasters must have matching spatial resolution, extent, CRS, and pixe
 |---|---|
 | Analysis months | User-defined |
 | Analysis year | User-defined |
-| Daily analysis window | 10 AM–8 PM |
-| Timestamp interval | 5 minutes |
+| Daily analysis window | 4 AM–10 PM |
+| Timestamp interval | 10 minutes |
 | Time zone | User-defined |
 | Reference height | User-defined column or numeric value in meters |
 | Obstruction directions | 360 |
